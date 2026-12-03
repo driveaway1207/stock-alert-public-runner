@@ -20,6 +20,7 @@ import os
 import time
 import json
 import signal
+import math
 import traceback
 from contextlib import contextmanager
 from datetime import datetime, timedelta
@@ -49,6 +50,7 @@ MIN_FRESH_COVERAGE = float(os.getenv("MIN_FRESH_COVERAGE", "0.965"))
 ALLOW_STOCK_ALERT_IF_STALE_ONLY = os.getenv("ALLOW_STOCK_ALERT_IF_STALE_ONLY", "1") == "1"
 
 BAOSTOCK_READY = False
+BAOSTOCK_EMPTY_STREAK = 0
 
 SAMPLE_CODES = [
     "000001", "000002", "000333", "000651", "000858",
@@ -236,43 +238,65 @@ def baostock_login_once():
     global BAOSTOCK_READY
     if BAOSTOCK_READY:
         return True
-    lg = bs.login()
+    with time_limit(PER_STOCK_TIMEOUT, "baostock login"):
+        lg = bs.login()
     log(f"[BAOSTOCK LOGIN] {lg.error_code} {lg.error_msg}")
-    if lg.error_code == "0":
-        BAOSTOCK_READY = True
-        return True
-    return False
+    BAOSTOCK_READY = str(lg.error_code) == "0"
+    return BAOSTOCK_READY
 
 
 def baostock_logout_once():
     global BAOSTOCK_READY
-    if BAOSTOCK_READY:
+    was_ready = BAOSTOCK_READY
+    BAOSTOCK_READY = False
+    if was_ready:
         try:
-            bs.logout()
+            with time_limit(PER_STOCK_TIMEOUT, "baostock logout"):
+                bs.logout()
             log("[BAOSTOCK LOGOUT] success")
         except Exception as e:
             log(f"[BAOSTOCK LOGOUT WARN] {repr(e)}")
-    BAOSTOCK_READY = False
 
 
-def fetch_baostock_window(code, start_date, end_date):
-    if not baostock_login_once():
-        return None
-    with time_limit(PER_STOCK_TIMEOUT, f"baostock {code}"):
-        rs = bs.query_history_k_data_plus(
-            baostock_code(code),
-            "date,open,high,low,close,volume,amount",
-            start_date=start_date,
-            end_date=end_date,
-            frequency="d",
-            adjustflag="2",
-        )
-        rows, fields = [], rs.fields
-        while rs.next():
-            rows.append(rs.get_row_data())
-    if not rows:
-        return None
-    return normalize_daily_columns(pd.DataFrame(rows, columns=fields))
+def fetch_baostock_window(code, start_date, end_date, require_target=False):
+    global BAOSTOCK_EMPTY_STREAK
+    target = datetime.strptime(end_date, "%Y-%m-%d").date()
+    for attempt in range(2):
+        try:
+            if not baostock_login_once():
+                raise RuntimeError("BaoStock login failed")
+            with time_limit(PER_STOCK_TIMEOUT, f"baostock {code}"):
+                rs = bs.query_history_k_data_plus(
+                    baostock_code(code),
+                    "date,open,high,low,close,volume,amount",
+                    start_date=start_date, end_date=end_date,
+                    frequency="d", adjustflag="2",
+                )
+                if str(rs.error_code) != "0":
+                    raise RuntimeError(f"{rs.error_code}: {rs.error_msg}")
+                rows, fields = [], rs.fields
+                while rs.next():
+                    rows.append(rs.get_row_data())
+                if str(rs.error_code) != "0":
+                    raise RuntimeError(f"{rs.error_code}: {rs.error_msg}")
+            df = normalize_daily_columns(pd.DataFrame(rows, columns=fields)) if rows else None
+            if require_target:
+                if get_last_date(df) == target:
+                    BAOSTOCK_EMPTY_STREAK = 0
+                else:
+                    BAOSTOCK_EMPTY_STREAK += 1
+                    if BAOSTOCK_EMPTY_STREAK >= 3 and attempt == 0:
+                        log(f"[BAOSTOCK RECOVERY] {code} consecutive missing target; reconnect")
+                        BAOSTOCK_EMPTY_STREAK = 0
+                        baostock_logout_once()
+                        continue
+            return df
+        except Exception as e:
+            log(f"[BAOSTOCK RECOVERY] {code} attempt={attempt+1}: {repr(e)}")
+            BAOSTOCK_EMPTY_STREAK = 0
+            baostock_logout_once()
+            if attempt == 1:
+                raise
 
 
 def fetch_eastmoney_window(code, start_date, end_date):
@@ -428,19 +452,58 @@ def update_by_snapshot(code, old_df, target_date, row):
 
 def update_one_by_network(code, old_df, target_date):
     old_last = get_last_date(old_df)
-    start_date = old_last - timedelta(days=LOOKBACK_DAYS)
-    start_str = start_date.strftime("%Y-%m-%d")
+    start_str = (old_last - timedelta(days=LOOKBACK_DAYS)).strftime("%Y-%m-%d")
     end_str = target_date.strftime("%Y-%m-%d")
     notes = []
-    for source_name, func in [("BaoStock", fetch_baostock_window), ("EastMoney", fetch_eastmoney_window)]:
+    for source_name in ("BaoStock", "EastMoney"):
         try:
-            df_new = func(code, start_str, end_str)
-            if df_new is not None and not df_new.empty:
-                merged = merge_kline(old_df, df_new)
-                return merged, source_name, ""
+            if source_name == "BaoStock":
+                df_new = fetch_baostock_window(code, start_str, end_str, require_target=True)
+            else:
+                df_new = fetch_eastmoney_window(code, start_str, end_str)
+            if df_new is None or df_new.empty or get_last_date(df_new) != target_date:
+                notes.append(f"{source_name}:目标日缺失(返回日期={get_last_date(df_new)})")
+                continue
+            cols = ["open", "high", "low", "close", "volume", "amount"]
+            df_new = df_new.copy()
+            for col in cols:
+                df_new[col] = pd.to_numeric(df_new[col], errors="coerce")
+            fresh = df_new[df_new["date"] > pd.Timestamp(old_last)]
+            if fresh.empty or not fresh[cols].apply(lambda s: s.map(math.isfinite)).all().all():
+                notes.append(f"{source_name}:增量数据缺失或非有限值")
+                continue
+            if ((fresh[["open", "high", "low", "close"]] <= 0).any().any()
+                    or (fresh["high"] < fresh[["open", "close", "low"]].max(axis=1)).any()
+                    or (fresh["low"] > fresh[["open", "close", "high"]].min(axis=1)).any()
+                    or (fresh[["volume", "amount"]] < 0).any().any()):
+                notes.append(f"{source_name}:增量OHLCV不合法")
+                continue
+            if source_name == "EastMoney":
+                unit = infer_cache_volume_unit(old_df)
+                if unit == "unknown":
+                    notes.append("EastMoney:缓存成交量单位无法确认")
+                    continue
+                if unit == "share":
+                    df_new["volume"] *= 100.0
+                overlap = old_df.merge(df_new, on="date", suffixes=("_old", "_new"))
+                if overlap.empty:
+                    notes.append("EastMoney:无重叠日期验证复权与量纲")
+                    continue
+                consistent = True
+                for col in ["open", "high", "low", "close"]:
+                    a, b = overlap[col+"_old"], overlap[col+"_new"]
+                    consistent = consistent and bool((a.notna() & b.notna() & ((a-b).abs() <= (a.abs()*0.005).clip(lower=0.02))).all())
+                a, b = overlap["volume_old"], overlap["volume_new"]
+                consistent = consistent and bool((a.notna() & b.notna() & ((a-b).abs() <= (a.abs()*0.05).clip(lower=1))).all())
+                if not consistent:
+                    notes.append("EastMoney:重叠K线复权或量纲不一致")
+                    continue
+                df_new = df_new[df_new["date"] > pd.Timestamp(old_last)]
+            merged = merge_kline(old_df, df_new)
+            return merged, source_name, "；".join(notes)
         except Exception as e:
             notes.append(f"{source_name}:{repr(e)}")
-    return None, "none", "；".join(notes[:2])
+    return None, "none", "；".join(notes)
 
 
 def main():
@@ -564,7 +627,7 @@ def main():
             else:
                 status = "stale_or_suspended"
                 stale += 1
-                rows.append({"code": code, "股票代码": stock_code(code), "status": status, "old_last_date": old_last_s, "new_last_date": old_last_s, "source": source or "none", "rows_before": len(old_df), "rows_after": len(old_df), "note": (note + "；无可用增量，疑似停牌/无交易/数据源未同步").strip("；")})
+                rows.append({"code": code, "股票代码": stock_code(code), "status": status, "old_last_date": old_last_s, "new_last_date": old_last_s, "source": source or "none", "rows_before": len(old_df), "rows_after": len(old_df), "note": (note + "；目标日数据未确认，不代表实际停牌").strip("；")})
                 new_last_s = old_last_s
         if idx <= 20 or idx % PROGRESS_EVERY == 0 or idx == update_count:
             elapsed = time.time() - start_ts
